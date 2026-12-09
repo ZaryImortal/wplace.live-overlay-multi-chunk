@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         Wplace Overlay Multi-chunk + HUD By Zary
 // @namespace    http://tampermonkey.net/
-// @version      0.8.8
+// @version      0.8.10
 // @description  Overlay multi-chunk para Wplace.live com HUD, seletor de overlay, botão "Ir para Overlay", cache local e alerta de atualização automática.
 // @author       Zary
+// @homepage     https://github.com/ZaryImortal/wplace.live-overlay-multi-chunk
+// @homepageURL  https://github.com/ZaryImortal/wplace.live-overlay-multi-chunk
 // @match        https://wplace.live/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=zarystore.net
 // @license      MIT
@@ -18,7 +20,7 @@
 (async function () {
     'use strict';
 
-    const CURRENT_VERSION = "0.8.8";
+    const CURRENT_VERSION = "0.8.10";
     const CACHE_KEY = "wplace_overlay_cache_v1";
     const CACHE_TIME = 24 * 60 * 60 * 1000; // 24h
     const CACHE_VERSION_KEY = "wplace_overlay_script_version";
@@ -152,21 +154,32 @@
     }
 
     // 🔧 Prepara overlays como canvas únicos
-    for (const obj of overlaysRaw) {
-        const { img, width, height } = await loadImage(obj.url);
-        const startX = obj.chunk[0] * CHUNK_WIDTH + obj.coords[0];
-        const startY = obj.chunk[1] * CHUNK_HEIGHT + obj.coords[1];
+    // Se UMA imagem falhar (link morto, CORS inválido etc.) o script continua:
+    // só aquele overlay fica indisponível em vez de derrubar o menu/HUD inteiro.
+    for (let idx = 0; idx < overlaysRaw.length; idx++) {
+        const obj = overlaysRaw[idx];
+        try {
+            const { img, width, height } = await loadImage(obj.url);
+            const startX = obj.chunk[0] * CHUNK_WIDTH + obj.coords[0];
+            const startY = obj.chunk[1] * CHUNK_HEIGHT + obj.coords[1];
 
-        const sourceCanvas = new OffscreenCanvas(width, height);
-        const sourceCtx = sourceCanvas.getContext("2d");
-        sourceCtx.drawImage(img, 0, 0, width, height);
+            const sourceCanvas = new OffscreenCanvas(width, height);
+            const sourceCtx = sourceCanvas.getContext("2d");
+            sourceCtx.drawImage(img, 0, 0, width, height);
 
-        obj.startX = startX;
-        obj.startY = startY;
-        obj.width = width;
-        obj.height = height;
-        obj.sourceCanvas = sourceCanvas;
-        obj.sourceCtx = sourceCtx;
+            obj.startX = startX;
+            obj.startY = startY;
+            obj.width = width;
+            obj.height = height;
+            obj.sourceCanvas = sourceCanvas;
+            obj.sourceCtx = sourceCtx;
+        } catch (err) {
+            obj.sourceCanvas = null;
+            console.warn(
+                `[Overlay] Imagem indisponível (${idx + 1}): ${obj?.url}`,
+                "— overlay será ignorado. Verifique o link no imagens.js (CORS/404)."
+            );
+        }
     }
 
     // 🧭 HUD
@@ -444,53 +457,90 @@
         }
     });
 
-    // 🕐 Aguarda o container aparecer na DOM antes de injetar
-    function waitForContainer(callback, timeout = 15000) {
-        const start = Date.now();
-        const interval = setInterval(() => {
-            // Seletor exato baseado no HTML fonte atual do site
-            const el = document.querySelector("div.absolute.top-2.left-2.z-30.flex.flex-col.gap-3")
-                    || document.querySelector('button[title="Overlays"]')?.parentElement
-                    || document.querySelector('button[title="Refresh"]')?.parentElement
-                    || document.querySelector("button.btn-square")?.parentElement;
-            if (el) {
-                clearInterval(interval);
-                console.log("[Overlay] Container encontrado:", el);
-                callback(el);
-            } else if (Date.now() - start > timeout) {
-                clearInterval(interval);
-                console.warn("[Overlay] Container não encontrado após timeout. Usando fallback fixo.");
-                let fallback = document.getElementById("overlay-fallback-container");
-                if (!fallback) {
-                    fallback = document.createElement("div");
-                    fallback.id = "overlay-fallback-container";
-                    fallback.style.position = "fixed";
-                    fallback.style.top = "10px";
-                    fallback.style.left = "10px";
-                    fallback.style.zIndex = "99998";
-                    fallback.style.display = "flex";
-                    fallback.style.flexDirection = "column";
-                    fallback.style.gap = "4px";
-                    document.body.appendChild(fallback);
-                }
-                callback(fallback);
-            }
-        }, 300);
+    // ===================== 🧩 MENU / SELETOR DE OVERLAY =====================
+    // O site é feito em Svelte e troca os nomes/utilitários das classes com frequência.
+    // Por isso o container do menu NÃO é mais buscado por uma lista fixa de classes:
+    // ele é localizado pela posição (canto superior esquerdo) e pelos botões internos.
+    const MENU_ID = "overlay-menu-zary";
+
+    function isCornerColumn(el) {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+        if (el.closest("dialog, [role='dialog']")) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 16 || r.height < 16) return false;
+        if (r.left > 72 || r.top > 72) return false; // precisa estar no canto superior esquerdo
+        return !!el.querySelector("button");
     }
 
-    function patchUI(buttonContainer) {
-        if (document.getElementById("overlay-selector")) return; // já injetado
+    function findControlsContainer() {
+        // 1) Layout atual (tokens de safe-area) — tolerante a mudanças no sufixo
+        for (const el of document.querySelectorAll(
+            'div[class*="left-safe"][class*="flex-col"], div[class*="top-safe"][class*="flex-col"]'
+        )) {
+            if (isCornerColumn(el)) return el;
+        }
+
+        // 2) Layout antigo (classes exatas usadas antes da mudança do site)
+        const legacy = document.querySelector("div.absolute.top-2.left-2.z-30.flex.flex-col");
+        if (isCornerColumn(legacy)) return legacy;
+
+        // 3) Varredura genérica: qualquer coluna no canto superior esquerdo
+        const generic = [...document.querySelectorAll("div.absolute, div.fixed")]
+            .filter((el) =>
+                el.classList.contains("flex") &&
+                el.classList.contains("flex-col") &&
+                isCornerColumn(el)
+            )
+            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        if (generic.length) return generic[0];
+
+        // 4) Último recurso: achar pelo botão do site (title/aria-label mudam às vezes)
+        const anchors = [
+            'button[title="Overlays"]',
+            'button[title="Refresh"]',
+            'button[aria-label="Overlays"]',
+            'button[aria-label="Refresh"]',
+            'button[aria-label="Atualizar"]',
+            'button[aria-label="Informações"]',
+            'button[aria-label="Info"]'
+        ];
+        for (const sel of anchors) {
+            const parent = document.querySelector(sel)?.parentElement;
+            if (parent && !parent.closest("dialog, [role='dialog']")) return parent;
+        }
+        return null;
+    }
+
+    function patchGoToOverlayButton() {
+        const btn = document.getElementById("goto-overlay-btn");
+        if (!btn) return;
+        const disabled = currentOverlayId === null;
+        btn.disabled = disabled;
+        btn.style.opacity = disabled ? "0.45" : "1";
+        btn.style.cursor = disabled ? "default" : "pointer";
+    }
+
+    function createOverlayMenu() {
+        const wrap = document.createElement("div");
+        wrap.id = MENU_ID;
+        wrap.style.display = "flex";
+        wrap.style.flexDirection = "column";
+        wrap.style.gap = "4px";
+        wrap.style.marginTop = "2px";
 
         const overlaySelector = document.createElement("select");
         overlaySelector.id = "overlay-selector";
-        overlaySelector.style.marginTop = "6px";
+        overlaySelector.title = "Selecione o overlay";
+        overlaySelector.style.width = "100%";
+        overlaySelector.style.maxWidth = "160px";
         overlaySelector.style.padding = "4px 6px";
         overlaySelector.style.backgroundColor = "#222";
         overlaySelector.style.color = "white";
-        overlaySelector.style.border = "none";
-        overlaySelector.style.borderRadius = "4px";
-        overlaySelector.style.fontSize = "13px";
-        overlaySelector.title = "Selecione o overlay";
+        overlaySelector.style.border = "1px solid #555";
+        overlaySelector.style.borderRadius = "6px";
+        overlaySelector.style.fontSize = "12px";
+        overlaySelector.style.fontFamily = "monospace, monospace";
+        overlaySelector.style.cursor = "pointer";
 
         const noneOption = document.createElement("option");
         noneOption.value = "";
@@ -500,85 +550,122 @@
         overlaysRaw.forEach((overlay, idx) => {
             const opt = document.createElement("option");
             opt.value = idx;
-            opt.textContent = overlayNames[idx] ?? `Overlay #${idx + 1}`;
+            const label = overlayNames[idx] ?? `Overlay #${idx + 1}`;
+            if (!overlay?.sourceCanvas) {
+                opt.textContent = `${label} (imagem indisponível)`;
+                opt.disabled = true;
+            } else {
+                opt.textContent = label;
+            }
             overlaySelector.appendChild(opt);
         });
 
-        overlaySelector.value = currentOverlayId !== null ? currentOverlayId : "";
+        overlaySelector.value = currentOverlayId !== null ? String(currentOverlayId) : "";
         overlaySelector.addEventListener("change", (e) => {
             const val = e.target.value;
-            if (val === "") {
-                currentOverlayId = null;
-            } else {
-                currentOverlayId = Number(val);
-                resetProgress();
-                updateHUD();
-                patchGoToOverlayButton();
-            }
+            currentOverlayId = val === "" ? null : Number(val);
+            resetProgress();
+            updateHUD();
+            patchGoToOverlayButton();
         });
-
-        buttonContainer.appendChild(overlaySelector);
-        patchGoToOverlayButton();
-    }
-
-    function patchGoToOverlayButton() {
-        if (document.getElementById("goto-overlay-btn")) return;
-        const selectorEl = document.getElementById("overlay-selector");
-        if (!selectorEl) return;
 
         const gotoButton = document.createElement("button");
         gotoButton.id = "goto-overlay-btn";
         gotoButton.textContent = "Ir para Overlay";
-        gotoButton.style.marginLeft = "6px";
-        gotoButton.style.padding = "4px 8px";
-        gotoButton.style.borderRadius = "4px";
-        gotoButton.style.border = "none";
-        gotoButton.style.backgroundColor = "#0e0e0e7f";
+        gotoButton.style.width = "100%";
+        gotoButton.style.maxWidth = "160px";
+        gotoButton.style.padding = "4px 6px";
+        gotoButton.style.borderRadius = "6px";
+        gotoButton.style.border = "1px solid #555";
+        gotoButton.style.backgroundColor = "#0e0e0e";
         gotoButton.style.color = "white";
+        gotoButton.style.fontSize = "11px";
+        gotoButton.style.fontFamily = "monospace, monospace";
         gotoButton.style.cursor = "pointer";
-        selectorEl.after(gotoButton);
-
         gotoButton.addEventListener("click", () => {
             if (currentOverlayId === null) return;
             const coords = overlayCoords[currentOverlayId] ?? { lat: 0, lng: 0 };
             window.location.href = `https://wplace.live/?lat=${coords.lat}&lng=${coords.lng}`;
         });
+
+        wrap.appendChild(overlaySelector);
+        wrap.appendChild(gotoButton);
+        return wrap;
     }
 
-    // HUD arrastável
-    hudHeader.style.cursor = "move";
-    let isDragging = false;
-    let dragOffsetX = 0;
-    let dragOffsetY = 0;
+    let cachedContainer = null;
 
-    hudHeader.addEventListener("mousedown", (e) => {
-        if (e.target === minimizeBtn) return;
-        isDragging = true;
-        dragOffsetX = e.clientX - hud.getBoundingClientRect().left;
-        dragOffsetY = e.clientY - hud.getBoundingClientRect().top;
-        document.body.style.userSelect = "none";
-    });
+    function getControlsContainer() {
+        if (cachedContainer && isCornerColumn(cachedContainer)) return cachedContainer;
+        cachedContainer = findControlsContainer();
+        return cachedContainer;
+    }
 
-    window.addEventListener("mouseup", () => {
-        isDragging = false;
-        document.body.style.userSelect = "";
-    });
-
-    window.addEventListener("mousemove", (e) => {
-        if (isDragging) {
-            hud.style.left = (e.clientX - dragOffsetX) + "px";
-            hud.style.top = (e.clientY - dragOffsetY) + "px";
+    function mountAsFixedPanel(menu) {
+        if (menu.parentElement !== document.body) {
+            menu.style.position = "fixed";
+            menu.style.top = "150px";
+            menu.style.left = "8px";
+            menu.style.zIndex = "99998";
+            menu.style.background = "rgba(0,0,0,0.75)";
+            menu.style.padding = "6px";
+            menu.style.borderRadius = "8px";
+            document.body.appendChild(menu);
+            console.warn("[Overlay] Container do site não encontrado. Menu exibido em painel fixo.");
         }
-    });
+    }
 
-    // Observer para recriar se o container for removido (ex: navegação SPA)
+    // Cria/reanexa o menu. Se o container do site não existir, usa um painel fixo
+    // no canto superior esquerdo para o menu nunca desaparecer.
+    function syncMenu() {
+        let menu = document.getElementById(MENU_ID);
+        if (!menu) menu = createOverlayMenu();
+
+        const container = getControlsContainer();
+        if (container) {
+            if (menu.parentElement !== container) {
+                menu.style.position = "";
+                menu.style.top = "";
+                menu.style.left = "";
+                menu.style.zIndex = "";
+                menu.style.background = "";
+                menu.style.padding = "";
+                menu.style.borderRadius = "";
+                container.appendChild(menu);
+                console.log("[Overlay] Menu injetado no container do site:", container);
+            }
+        } else {
+            mountAsFixedPanel(menu);
+        }
+
+        patchGoToOverlayButton();
+    }
+
+    let syncScheduled = false;
+    function scheduleSync(delay = 250) {
+        if (syncScheduled) return;
+        syncScheduled = true;
+        setTimeout(() => {
+            syncScheduled = false;
+            syncMenu();
+        }, delay);
+    }
+
+    // Observer: se o site redesenhar a UI (navegação SPA) e remover o menu, ele volta.
     const observer = new MutationObserver(() => {
-        if (!document.getElementById("overlay-selector")) {
-            waitForContainer(patchUI);
-        }
+        const menu = document.getElementById(MENU_ID);
+        if (!menu || !menu.isConnected) scheduleSync();
     });
     observer.observe(document.body, { childList: true, subtree: true });
 
-    // Inicia esperando o container aparecer na DOM
-    waitForContainer(patchUI);
+    // Injeção inicial: tenta por ~12s (o mapa/UI do site demora um pouco para montar)
+    (function waitAndMount(attempt = 0) {
+        syncMenu();
+        const container = getControlsContainer();
+        const menu = document.getElementById(MENU_ID);
+        const stillFallback = !container || !menu || menu.parentElement === document.body;
+        if (stillFallback && attempt < 40) {
+            setTimeout(() => waitAndMount(attempt + 1), 300);
+        }
+    })();
 })();
